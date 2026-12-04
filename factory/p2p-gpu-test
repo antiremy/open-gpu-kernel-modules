@@ -149,13 +149,17 @@ wait_for_free_gpus() {
     return 1
 }
 
+# Read /proc/modules directly: "lsmod | grep -q" can fail with SIGPIPE under pipefail.
+loaded() { grep -q "^$1 " /proc/modules; }
+
 unload_nvidia() {
     local m
     for m in $MODULES_ALL; do
-        if lsmod | grep -q "^$m "; then
+        if loaded "$m"; then
             rmmod "$m" || return 1
         fi
     done
+    ! loaded nvidia
 }
 
 uvm_major() { awk '$2=="nvidia-uvm"{print $1}' /proc/devices; }
@@ -237,9 +241,10 @@ main() {
     fetch_inputs
     [ "$DRY_RUN" = 1 ] && { log "dry run: inputs OK in $WORK"; trap - EXIT; exit 0; }
 
-    lsmod | grep -q '^nvidia_peermem ' && PEERMEM=1
+    loaded nvidia_peermem && PEERMEM=1
     systemctl is-active -q nvidia-persistenced && PERSISTENCED=1
     UVM_MAJOR=$(uvm_major)
+    START=$(date +%s)
     trap restore EXIT
 
     stop_workloads
@@ -249,7 +254,7 @@ main() {
     unload_nvidia || { skip "could not unload the current driver"; return; }
     if ! load_test_driver; then
         echo "Test driver $VERSION failed to load:" >> "$OUT"
-        dmesg | grep -iE 'nvidia|nvrm' | tail -40 >> "$OUT"
+        journalctl -k --since "@$START" --no-pager -o short-precise | tail -60 >> "$OUT"
         return
     fi
     echo "Loaded: $(head -1 /proc/driver/nvidia/version)" >> "$OUT"

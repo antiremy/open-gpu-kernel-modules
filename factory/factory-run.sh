@@ -113,7 +113,7 @@ port_release() {
     fi
 
     if [ -f "$(git -C "$dir" rev-parse --git-path CHERRY_PICK_HEAD)" ] \
-        || git -C "$dir" diff --name-only --diff-filter=U | grep -q . \
+        || [ -n "$(git -C "$dir" diff --name-only --diff-filter=U)" ] \
         || ! git -C "$dir" diff --quiet HEAD; then
         block_issue "$issue" "p2p-factory could not finish the cherry-pick onto $new. Log is in the factory container at $LOGDIR/claude-$new.log."
         return 1
