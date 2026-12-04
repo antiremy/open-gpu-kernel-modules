@@ -1,0 +1,260 @@
+#!/bin/bash
+# Runs on the Proxmox host as root. Takes no paths: it pulls a staged build
+# from the factory container, swaps it in, runs the P2P check, and always
+# swaps the known-good driver back.
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+FACTORY_CT=107
+STAGE=/srv/p2p-stage
+WORKLOADS="103:strata.service 103:strata-qwen4.service"
+GPU_CTS="103 106"
+WINDOW_START=3
+WINDOW_END=4
+IDLE_MAX_UTIL=10
+LIB=/usr/local/lib/p2p-test
+STATE=/var/lib/p2p-test
+CACHE=/var/cache/p2p-test
+LOGDIR=/var/log/p2p-test
+MODULES_ALL="nvidia_peermem nvidia_drm nvidia_modeset nvidia_uvm nvidia"
+
+FORCE=0
+DRY_RUN=0
+case "${1:-}" in
+    --force) FORCE=1 ;;
+    --dry-run) FORCE=1; DRY_RUN=1 ;;
+    "") ;;
+    *) echo "usage: $0 [--force|--dry-run]"; exit 2 ;;
+esac
+
+OUT=""
+WORK=""
+VERSION=unknown
+SHA=unknown
+RESULT_CODE=1
+DRIVER_TOUCHED=0
+PEERMEM=0
+PERSISTENCED=0
+UVM_MAJOR=""
+
+log() { echo "[$(date '+%F %T')] $*"; }
+die() {
+    log "ERROR: $*"
+    [ -n "$OUT" ] && echo "ERROR: $*" >> "$OUT"
+    exit 1
+}
+ct() { timeout 120 pct exec "$FACTORY_CT" -- "$@"; }
+
+exec 9>/run/p2p-gpu-test.lock
+flock -n 9 || die "another run is active"
+
+in_window() {
+    local h
+    h=$(date +%-H)
+    [ "$h" -ge "$WINDOW_START" ] && [ "$h" -lt "$WINDOW_END" ]
+}
+
+gpus_idle() {
+    local max=0 u
+    for _ in $(seq 1 12); do
+        for u in $(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits); do
+            [ "$u" -gt "$max" ] && max=$u
+        done
+        sleep 5
+    done
+    log "peak GPU utilization over 60s: ${max}%"
+    [ "$max" -le "$IDLE_MAX_UTIL" ]
+}
+
+request_pending() {
+    ct test -f "$STAGE/REQUEST" && ct test ! -f "$STAGE/RESULT"
+}
+
+read_request() {
+    VERSION=$(ct cat "$STAGE/VERSION")
+    SHA=$(ct cat "$STAGE/SHA")
+    [[ "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "bad version '$VERSION'"
+    [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "bad sha '$SHA'"
+}
+
+fetch_inputs() {
+    local f run
+    WORK=$(mktemp -d /tmp/p2p-test.XXXXXX)
+    for f in nvidia.ko nvidia-uvm.ko patch-libcuda-p2p.py; do
+        timeout 300 pct pull "$FACTORY_CT" "$STAGE/$f" "$WORK/$f" || die "cannot pull $f"
+    done
+    [ "$(modinfo -F version "$WORK/nvidia.ko")" = "$VERSION" ] || die "nvidia.ko is not $VERSION"
+    [ "$(modinfo -F vermagic "$WORK/nvidia.ko" | cut -d' ' -f1)" = "$(uname -r)" ] || die "nvidia.ko not built for $(uname -r)"
+
+    run="$CACHE/NVIDIA-Linux-x86_64-$VERSION.run"
+    mkdir -p "$CACHE"
+    if [ ! -f "$run" ]; then
+        curl -fsSL -o "$run.part" "https://download.nvidia.com/XFree86/Linux-x86_64/$VERSION/$(basename "$run")" || die "download failed"
+        mv "$run.part" "$run"
+    fi
+    sh "$run" --extract-only --target "$WORK/run" >/dev/null || die "cannot extract $run"
+
+    mkdir -p "$WORK/lib" "$WORK/fw/nvidia/$VERSION"
+    cp "$WORK/run/libcuda.so.$VERSION" "$WORK/lib/"
+    ln -s "libcuda.so.$VERSION" "$WORK/lib/libcuda.so.1"
+    for f in "$WORK"/run/libnvidia-ptxjitcompiler.so.* "$WORK"/run/libnvidia-gpucomp.so.*; do
+        [ -f "$f" ] && cp "$f" "$WORK/lib/"
+    done
+    cp "$WORK"/run/firmware/*.bin "$WORK/fw/nvidia/$VERSION/"
+
+    # The patch script comes from the factory, so it runs unprivileged.
+    chmod 0755 "$WORK" "$WORK/lib"
+    chown nobody "$WORK/lib/libcuda.so.$VERSION"
+    setpriv --reuid=nobody --regid=nogroup --clear-groups \
+        python3 -I "$WORK/patch-libcuda-p2p.py" "$WORK/lib/libcuda.so.$VERSION" >> "$OUT" 2>&1 \
+        || die "libcuda patch failed"
+    chown root "$WORK/lib/libcuda.so.$VERSION"
+}
+
+save_baseline() {
+    log "saving baseline on the current driver"
+    if ! python3 -I "$LIB/p2p_check.py" "$STATE/baseline" >> "$OUT" 2>&1; then
+        rm -f "$STATE/baseline"
+        die "baseline check failed"
+    fi
+}
+
+stop_workloads() {
+    local w
+    for w in $WORKLOADS; do
+        log "stopping ${w#*:} in CT ${w%%:*}"
+        timeout 180 pct exec "${w%%:*}" -- systemctl stop "${w#*:}"
+    done
+}
+
+start_workloads() {
+    local w
+    for w in $WORKLOADS; do
+        log "starting ${w#*:} in CT ${w%%:*}"
+        timeout 180 pct exec "${w%%:*}" -- systemctl start "${w#*:}" || log "WARN: could not start $w"
+    done
+}
+
+gpu_users() {
+    fuser /dev/nvidia* 2>/dev/null | tr -s ' ' '\n' | grep -v '^$' | sort -u
+}
+
+wait_for_free_gpus() {
+    for _ in $(seq 1 30); do
+        [ -z "$(gpu_users)" ] && return 0
+        sleep 2
+    done
+    log "GPU still held by:"
+    gpu_users | while read -r pid; do ps -o pid=,comm= -p "$pid"; done
+    return 1
+}
+
+unload_nvidia() {
+    local m
+    for m in $MODULES_ALL; do
+        if lsmod | grep -q "^$m "; then
+            rmmod "$m" || return 1
+        fi
+    done
+}
+
+uvm_major() { awk '$2=="nvidia-uvm"{print $1}' /proc/devices; }
+
+load_test_driver() {
+    echo -n "$WORK/fw" > /sys/module/firmware_class/parameters/path
+    insmod "$WORK/nvidia.ko" || return 1
+    insmod "$WORK/nvidia-uvm.ko" || return 1
+    nvidia-modprobe -u -c=0
+    grep -q " $VERSION " /proc/driver/nvidia/version
+}
+
+restore_driver() {
+    log "restoring known-good driver"
+    unload_nvidia || log "WARN: could not unload test driver"
+    echo -n "" > /sys/module/firmware_class/parameters/path
+    modprobe nvidia && modprobe nvidia_uvm && modprobe nvidia_modeset && modprobe nvidia_drm
+    [ "$PEERMEM" = 1 ] && modprobe nvidia_peermem
+    nvidia-modprobe -u -c=0
+    if [ "$(uvm_major)" != "$UVM_MAJOR" ]; then
+        log "nvidia-uvm major changed $UVM_MAJOR -> $(uvm_major); restarting GPU containers"
+        for c in $GPU_CTS; do timeout 300 pct reboot "$c"; done
+    fi
+}
+
+restore() {
+    trap - EXIT TERM INT HUP
+    [ "$DRIVER_TOUCHED" = 1 ] && restore_driver
+    [ "$PERSISTENCED" = 1 ] && systemctl start nvidia-persistenced
+    start_workloads
+    nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader || log "WARN: nvidia-smi failed after restore"
+    report
+    [ -n "$WORK" ] && rm -rf "$WORK"
+}
+
+report() {
+    local verdict
+    trap - EXIT TERM INT HUP
+    [ "$DRY_RUN" = 1 ] && return
+    case "$RESULT_CODE" in
+        0) verdict=PASS ;;
+        2) verdict=SKIP ;;
+        *) verdict=FAIL ;;
+    esac
+    {
+        echo "VERDICT=$verdict"
+        echo "VERSION=$VERSION"
+        echo "SHA=$SHA"
+        echo "HOST=$(hostname) kernel $(uname -r)"
+        echo "---"
+        cat "$OUT"
+    } > "$OUT.report"
+    timeout 120 pct push "$FACTORY_CT" "$OUT.report" "$STAGE/RESULT" --user 1000 --group 1000 \
+        || log "WARN: could not push result to CT $FACTORY_CT"
+    log "result: $verdict (full log $OUT)"
+}
+
+skip() {
+    echo "Skipped: $*" >> "$OUT"
+    log "skipped: $*"
+    RESULT_CODE=2
+}
+
+main() {
+    mkdir -p "$STATE" "$LOGDIR"
+    request_pending || { log "no pending test request"; exit 0; }
+    if [ "$FORCE" = 0 ]; then
+        in_window || { log "outside ${WINDOW_START}:00-${WINDOW_END}:00 window"; exit 0; }
+        gpus_idle || { log "GPUs busy, skipping tonight"; exit 0; }
+    fi
+    OUT="$LOGDIR/test-$(date +%Y%m%d-%H%M%S).log"
+    : > "$OUT"
+    trap report EXIT
+    trap 'exit 143' TERM INT HUP
+
+    read_request
+    log "testing $VERSION ($SHA)"
+    [ -f "$STATE/baseline" ] || save_baseline
+    fetch_inputs
+    [ "$DRY_RUN" = 1 ] && { log "dry run: inputs OK in $WORK"; trap - EXIT; exit 0; }
+
+    lsmod | grep -q '^nvidia_peermem ' && PEERMEM=1
+    systemctl is-active -q nvidia-persistenced && PERSISTENCED=1
+    UVM_MAJOR=$(uvm_major)
+    trap restore EXIT
+
+    stop_workloads
+    [ "$PERSISTENCED" = 1 ] && systemctl stop nvidia-persistenced
+    wait_for_free_gpus || { skip "GPUs still in use after stopping workloads"; return; }
+    DRIVER_TOUCHED=1
+    unload_nvidia || { skip "could not unload the current driver"; return; }
+    if ! load_test_driver; then
+        echo "Test driver $VERSION failed to load:" >> "$OUT"
+        dmesg | grep -iE 'nvidia|nvrm' | tail -40 >> "$OUT"
+        return
+    fi
+    echo "Loaded: $(head -1 /proc/driver/nvidia/version)" >> "$OUT"
+    LD_LIBRARY_PATH="$WORK/lib" timeout 600 python3 -I "$LIB/p2p_check.py" "$STATE/baseline" >> "$OUT" 2>&1
+    RESULT_CODE=$?
+}
+
+main
