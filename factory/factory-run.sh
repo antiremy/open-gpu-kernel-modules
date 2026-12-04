@@ -82,7 +82,7 @@ p2p-factory labeled this factory-blocked and will not retry. Remove the label to
 port_release() {
     local issue title new base patches dir summary branch
     issue=$(gh issue list --state open --search 'in:title "automatic P2P update failed" -label:factory-blocked' \
-        --json number,title -q '.[0] | "\(.number) \(.title)"') || return 1
+        --json number,title -q '.[0] // empty | "\(.number) \(.title)"') || return 1
     [ -n "$issue" ] || { log "no failed-update issue"; return 0; }
     title=${issue#* }
     issue=${issue%% *}
@@ -176,6 +176,12 @@ stage_test() {
     read -r pr head sha <<< "$pr"
     version=${head%-p2p-auto}
     [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { log "PR #$pr head '$head' is not a release branch"; return 0; }
+    # GitHub's label filter can lag behind a relabel, so never re-test a finished commit.
+    if compgen -G "$LOGDIR/results/$pr-$sha-*" > /dev/null \
+        && ! grep -qx 'VERDICT=SKIP' "$(ls -t "$LOGDIR/results/$pr-$sha-"* | head -1)"; then
+        log "PR #$pr @ $sha already has a result"
+        return 0
+    fi
 
     dir="$WORKTREES/test-$version"
     rm -rf "$dir"; git -C "$SRC" worktree prune
