@@ -1,0 +1,12 @@
+#!/bin/bash
+# autosuspend CommandWakeup: print when the next P2P test runs, as a UTC epoch,
+# but only if p2p-factory has a test staged. A single space means "no wakeup"
+# (autosuspend reads the first line, so the output must never be empty).
+set -uo pipefail
+
+none() { echo " "; exit 0; }
+
+timeout 30 pct exec 107 -- test -f /srv/p2p-stage/REQUEST 2>/dev/null || none
+next=$(systemctl show -P NextElapseUSecRealtime p2p-gpu-test.timer 2>/dev/null)
+[ -n "$next" ] || none
+date -d "$next" +%s 2>/dev/null || none
