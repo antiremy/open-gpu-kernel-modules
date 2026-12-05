@@ -13,6 +13,7 @@ STAGE=/srv/p2p-stage
 LOGDIR=$HOME/logs
 STRATA_URL=http://192.168.2.144:8080/v1
 PI_MODEL=strata/qwen3.8-flash-next-unsloth-ud-q6_k_xl
+TESTED=$LOGDIR/tested-modules
 # --rehearse VERSION: run the port for VERSION with no GitHub writes.
 REHEARSE=""
 [ "${1:-}" = "--rehearse" ] && REHEARSE=${2:?usage: --rehearse VERSION}
@@ -263,8 +264,13 @@ EOF
     gh issue close "$issue" --comment "p2p-factory opened a PR for $new."
 }
 
+# Same key means the same modules and libcuda patch, so the same GPU test result.
+test_key() {
+    git -C "$SRC" rev-parse "$1:kernel-open" "$1:patch-libcuda-p2p.py" | sha1sum | cut -c1-40
+}
+
 stage_test() {
-    local pr head sha version dir
+    local pr head sha version dir key prior verdict tested label
     if [ -f "$STAGE/REQUEST" ]; then
         if [ -z "$(find "$STAGE/REQUEST" -mmin +2880)" ]; then
             log "test already staged for $(cat "$STAGE/VERSION")"
@@ -282,10 +288,16 @@ stage_test() {
     read -r pr head sha <<< "$pr"
     version=${head%-p2p-auto}
     [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { log "PR #$pr head '$head' is not a release branch"; return 0; }
-    # GitHub's label filter can lag behind a relabel, so never re-test a finished commit.
-    if compgen -G "$LOGDIR/results/$pr-$sha-*" > /dev/null \
-        && ! grep -qx 'VERDICT=SKIP' "$(ls -t "$LOGDIR/results/$pr-$sha-"* | head -1)"; then
-        log "PR #$pr @ $sha already has a result"
+    # Only the modules and the libcuda patch decide the result, so reuse a result for the same ones.
+    key=$(test_key "$sha") || return 1
+    prior=$(awk -v k="$key" '$1 == k { v = $2; s = $3 } END { if (v) print v, s }' "$TESTED" 2>/dev/null)
+    if [ -n "$prior" ]; then
+        read -r verdict tested <<< "$prior"
+        log "PR #$pr @ $sha has the same modules as $tested ($verdict); not re-testing"
+        label=gpu-failed; [ "$verdict" = PASS ] && label=gpu-passed
+        gh pr comment "$pr" --body "No GPU test needed for \`$sha\`: \`kernel-open/\` and \`patch-libcuda-p2p.py\` are the same as in \`$tested\`, which got **$verdict**." \
+            || log "could not comment on PR #$pr"
+        gh pr edit "$pr" --remove-label needs-gpu-test --add-label "$label" || log "could not relabel PR #$pr"
         return 0
     fi
 
@@ -317,6 +329,9 @@ post_result() {
     result="$LOGDIR/results/$pr-$sha-$(date +%Y%m%d-%H%M%S).txt"
     mv "$STAGE/RESULT" "$result"
     rm -f "$STAGE"/*
+    case "$verdict" in
+        PASS|FAIL) echo "$(test_key "$sha") $verdict $sha" >> "$TESTED" || log "could not record $sha" ;;
+    esac
     gh pr comment "$pr" --body "### GPU test on ai-pve: $verdict
 Tested \`$sha\`.
 \`\`\`
