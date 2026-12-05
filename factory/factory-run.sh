@@ -3,6 +3,7 @@
 # 1. Ports the P2P commits onto a new NVIDIA release when the GitHub job hit a conflict.
 # 2. Stages PRs labeled needs-gpu-test for the host's nightly GPU test.
 # 3. Posts GPU test results back to the PR.
+# 4. Merges PRs whose modules passed the GPU test and makes the new release the default branch.
 set -euo pipefail
 
 REPO=antiremy/open-gpu-kernel-modules
@@ -251,12 +252,9 @@ $summary
 ### Review (Claude)
 $review
 
-Before merging:
-- [ ] GPU test passed
-- [ ] Review the conflict resolution above
-- [ ] Update the version in README.md and patch-libcuda-p2p.py
-
-After merging with "Rebase and merge", make \`$new-p2p\` the default branch and delete \`$branch\`.
+If the GPU test passes, p2p-factory updates the version in README.md and patch-libcuda-p2p.py,
+merges with "Rebase and merge", makes \`$new-p2p\` the default branch and deletes \`$branch\`.
+Add the \`hold\` label to review the conflict resolution first.
 
 Closes #$issue
 EOF
@@ -345,6 +343,117 @@ $(sed '1,/^---$/d' "$result" | tail -60)
     log "posted $verdict for PR #$pr"
 }
 
+version_newer() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]
+}
+
+# Replaces the old version with the new one in our docs. NVIDIA's half of the README already has it.
+# The GPU test does not cover hugetlb, so that line keeps the version it was checked on.
+bump_version() {
+    local dir=$1 old=$2 new=$3 re end
+    re=${old//./\\.}
+    end=$(grep -n '^# NVIDIA Linux Open GPU Kernel Module Source' "$dir/README.md" | cut -d: -f1)
+    [ -n "$end" ] || return 1
+    sed -i "1,${end}{/hugetlb/!s/$re/$new/g}" "$dir/README.md"
+    sed -i "s/$re/$new/g" "$dir/patch-libcuda-p2p.py"
+}
+
+merge_failed() {
+    gh pr comment "$1" --body "p2p-factory could not merge this PR: $2
+
+Remove the merge-failed label to retry." || log "could not comment on PR #$1"
+    gh pr edit "$1" --add-label merge-failed || log "could not label PR #$1"
+    return 1
+}
+
+# Prints the commit whose modules were tested: the head, or its parent if the head is our version bump.
+tested_commit() {
+    local sha=$1 version=$2
+    if [ "$(git -C "$SRC" log -1 --format=%s "$sha")" = "Update README and libcuda patch for $version" ] \
+        && [ -z "$(git -C "$SRC" diff --name-only "$sha~1" "$sha" | grep -vxE 'README\.md|patch-libcuda-p2p\.py')" ]; then
+        echo "$sha~1"
+        return
+    fi
+    echo "$sha"
+}
+
+# Add the "hold" label to a PR to stop this.
+merge_ready() {
+    local pr head base sha version key verdict current old dir bumped _
+    pr=$(gh pr list --state open --label gpu-passed \
+        --json number,headRefName,baseRefName,headRefOid,author,isCrossRepository,labels \
+        -q '[.[] | select(.author.login == "antiremy" and .isCrossRepository == false)
+            | select([.labels[].name] | index("hold") or index("merge-failed") | not)]
+            | sort_by(.number) | .[0] // empty | "\(.number) \(.headRefName) \(.baseRefName) \(.headRefOid)"') || return 1
+    [ -n "$pr" ] || { log "no PR ready to merge"; return 0; }
+    read -r pr head base sha <<< "$pr"
+    version=${head%-p2p-auto}
+    [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] && [ "$base" = "$version-p2p" ] \
+        || { merge_failed "$pr" "\`$head\` into \`$base\` is not a release PR."; return 1; }
+    git -C "$SRC" fetch -q origin "$sha" || return 1
+
+    # The label can be stale if commits were pushed after the test, so check the modules themselves.
+    key=$(test_key "$(tested_commit "$sha" "$version")") || return 1
+    verdict=$(awk -v k="$key" '$1 == k { v = $2 } END { print v }' "$TESTED" 2>/dev/null)
+    if [ "$verdict" != PASS ]; then
+        log "PR #$pr @ $sha has no GPU PASS for its modules; asking for a test"
+        gh pr edit "$pr" --remove-label gpu-passed --add-label needs-gpu-test || log "could not relabel PR #$pr"
+        return 0
+    fi
+
+    current=$(default_branch) || return 1
+    old=${current%-p2p}
+    [[ "$current" =~ ^[0-9.]+-p2p$ ]] \
+        || { merge_failed "$pr" "the default branch \`$current\` is not a release branch."; return 1; }
+    version_newer "$version" "$old" \
+        || { merge_failed "$pr" "$version is not newer than the default branch \`$current\`."; return 1; }
+
+    dir="$WORKTREES/merge-$version"
+    rm -rf "$dir"; git -C "$SRC" worktree prune
+    git -C "$SRC" worktree add -q --detach "$dir" "$sha" || return 1
+    git -C "$dir" config user.name "p2p-factory"
+    git -C "$dir" config user.email "antiremy@users.noreply.github.com"
+    if [ "$(tested_commit "$sha" "$version")" = "$sha" ]; then
+        grep -q "${old//./\\.}" "$dir/patch-libcuda-p2p.py" \
+            || { merge_failed "$pr" "patch-libcuda-p2p.py does not mention $old, so the version update would miss."; return 1; }
+        bump_version "$dir" "$old" "$version" \
+            || { merge_failed "$pr" "could not find the README section to update."; return 1; }
+        git -C "$dir" commit -qam "Update README and libcuda patch for $version" || return 1
+        git -C "$dir" push -q --force-with-lease="$head:$sha" origin "HEAD:refs/heads/$head" \
+            || { merge_failed "$pr" "pushing the version update failed."; return 1; }
+    fi
+    bumped=$(git -C "$dir" rev-parse HEAD)
+    rm -rf "$dir"; git -C "$SRC" worktree prune
+
+    log "merging PR #$pr ($version @ $bumped)"
+    # GitHub takes a moment to see a new push and work out if the PR can merge.
+    for _ in 1 2 3 4 5 6; do
+        gh pr merge "$pr" --rebase --match-head-commit "$bumped" && break
+        [ "$(gh pr view "$pr" --json state -q .state)" = MERGED ] && break
+        sleep 20
+        false
+    done || { merge_failed "$pr" "\`gh pr merge --rebase\` failed."; return 1; }
+    gh pr comment "$pr" --body "p2p-factory merged this after the GPU test passed." \
+        || log "could not comment on PR #$pr"
+}
+
+# Makes the newest merged release the default branch and deletes its -p2p-auto branch.
+# Runs every hour, so a failure here is retried.
+finish_merge() {
+    local latest version current
+    latest=$(gh pr list --state merged --label gpu-passed --json headRefName,baseRefName \
+        -q '[.[] | select(.headRefName | endswith("-p2p-auto")) | select(.baseRefName == (.headRefName | rtrimstr("-auto")))]
+            | map(.baseRefName | rtrimstr("-p2p")) | sort_by(split(".") | map(tonumber)) | .[-1] // empty') || return 1
+    [ -n "$latest" ] || return 0
+    current=$(default_branch) || return 1
+    version_newer "$latest" "${current%-p2p}" || return 0
+    log "making $latest-p2p the default branch"
+    gh repo edit "$REPO" --default-branch "$latest-p2p" || return 1
+    if git -C "$SRC" ls-remote --exit-code --heads origin "$latest-p2p-auto" > /dev/null; then
+        gh api -X DELETE "repos/$REPO/git/refs/heads/$latest-p2p-auto" > /dev/null || log "could not delete $latest-p2p-auto"
+    fi
+}
+
 main() {
     mkdir -p "$WORKTREES" "$LOGDIR"
     exec 9>"$HOME/.factory.lock"
@@ -356,6 +465,8 @@ main() {
         return
     fi
     post_result || log "posting result failed"
+    merge_ready || log "merge failed"
+    finish_merge || log "setting the default branch failed"
     port_release || log "port failed"
     stage_test || log "staging failed"
 }
