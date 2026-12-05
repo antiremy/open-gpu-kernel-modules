@@ -11,7 +11,7 @@ body:
     value: |
       Before filling out, please check if your issue has already been reported.
       
-      Also, please pead [CONTRIBUTING.md](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/CONTRIBUTING.md) for more details.
+      Also, please read [CONTRIBUTING.md](https://github.com/antiremy/open-gpu-kernel-modules/blob/HEAD/CONTRIBUTING.md) for more details.
       
       Thank you!
 - type: input
