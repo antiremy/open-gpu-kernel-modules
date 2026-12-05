@@ -5,6 +5,12 @@ No extra NVIDIA module parameters are needed.
 
 Based on [tinygrad's P2P patch](https://github.com/tinygrad/open-gpu-kernel-modules/blob/550.54.15-p2p/README.md).
 
+This is a standalone project. It is not affiliated with NVIDIA, and these patches are not sent to NVIDIA,
+tinygrad or other P2P forks. Report P2P problems and send pull requests to
+[antiremy/open-gpu-kernel-modules](https://github.com/antiremy/open-gpu-kernel-modules).
+The "How to Contribute" and "How to Report Issues" sections further down are NVIDIA's,
+and apply only to NVIDIA's own code.
+
 ## Supported configurations
 
 Tested on 620.70.06: RTX 3090 and RTX 3060 (Ampere only), over PCIe BAR1.
