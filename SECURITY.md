@@ -1,3 +1,9 @@
+# Security issues in the P2P patches
+
+For security issues in the P2P patches or tools in this repo, use a private
+[security advisory](https://github.com/antiremy/open-gpu-kernel-modules/security/advisories/new).
+Do not open a public issue. For issues in NVIDIA's own code, follow NVIDIA's process below.
+
 # Report a Security Vulnerability
 
 To report a potential security vulnerability in any NVIDIA product, please use either:

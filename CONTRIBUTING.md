@@ -1,21 +1,17 @@
-Thank you for all the enthusiasm around open-gpu-kernel-modules.
+This repo is NVIDIA's open GPU kernel modules with P2P patches on top. It is run on its own, apart from NVIDIA and other P2P forks.
 
-## Non-functional (cosmetic) changes
+## Where changes go
 
-While we appreciate your enthusiasm, we have decided not to accept non-functional changes such as
-non-code typo fixes, comment and language adjustments, whitespace changes, and similar.
+- Fixes to the P2P patches, the `libcuda` patch, `install.sh` or the release tooling: open a pull request here.
+- Bugs in NVIDIA's code that happen without the P2P patches: report them to
+  [NVIDIA](https://github.com/NVIDIA/open-gpu-kernel-modules) instead.
 
-Changes going into this codebase incur significant overhead. As such, we want to focus our resources
-on executable code improvements for now.
+## New driver releases
 
-If you have questions, or are unsure about the nature of your desired change, please ask us on the
-[Discussion boards](https://github.com/NVIDIA/open-gpu-kernel-modules/discussions)!
+Each NVIDIA release gets its own `<version>-p2p` branch. The `New driver release` workflow and
+`factory/` port the P2P commits onto each new release and open a pull request. The newest
+tested branch is the default branch.
 
 ## Code style
 
-We currently do not publish a code style guide, as we have many different components coming together.
-Please read the existing code in the repository, especially the one surrounding your proposed change,
-to get a feel for what you should aim for.
-
-Don't worry too much about it! We are happy to guide you through any neccessary style changes through
-code review of your PR.
+Match the code around your change.
