@@ -75,6 +75,9 @@ new NVIDIA releases. It cherry-picks these commits onto the new release tag, bui
 modules, and runs the `--check` on that release's `libcuda`. If all of that passes, it pushes
 the plain tag as `<version>-p2p` and opens a pull request into it from `<version>-p2p-auto`.
 If anything fails, it opens an issue with a link to the run.
+The `factory/` scripts on a test host run the GPU test on each pull request. When it passes,
+they update the version in the docs, merge the pull request and make `<version>-p2p` the
+default branch. Add the `hold` label to a pull request to stop the merge.
 
 ## Forcing 3090s to use PCIe instead of NVLink
 

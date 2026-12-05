@@ -97,11 +97,9 @@ jobs:
             --label needs-gpu-test --title "P2P patches for $NEW" --body "$(cat <<EOF
           \`$NEW-p2p\` is NVIDIA's $NEW tag. This adds the P2P commits from $BASE. It builds, and the libcuda patch found every signature.
 
-          Before merging:
-          - [ ] GPU test passed (p2p-factory on ai-pve posts it here)
-          - [ ] Update the version in README.md and patch-libcuda-p2p.py
-
-          After merging with "Rebase and merge", make \`$NEW-p2p\` the default branch and delete \`$NEW-p2p-auto\`.
+          p2p-factory on ai-pve runs the GPU test and posts the result here. If it passes, p2p-factory
+          updates the version in README.md and patch-libcuda-p2p.py, merges with "Rebase and merge",
+          makes \`$NEW-p2p\` the default branch and deletes \`$NEW-p2p-auto\`. Add the \`hold\` label to stop that.
 
           Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
           EOF
