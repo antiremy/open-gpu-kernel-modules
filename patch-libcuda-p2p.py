@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Patch NVIDIA 620.70.06 libcuda so GPUs with different chip IDs can use P2P.
+"""Patch NVIDIA 620.85.02 libcuda so GPUs with different chip IDs can use P2P.
 
 Checked only on an RTX 3090 and RTX 3060 pair. Exits if any signature is missing.
 """

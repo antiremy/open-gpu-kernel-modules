@@ -1,4 +1,4 @@
-# NVIDIA driver 620.70.06 with P2P patches
+# NVIDIA driver 620.85.02 with P2P patches
 
 Patched NVIDIA kernel modules for GPU-to-GPU transfers over PCIe BAR1 or NVLink.
 No extra NVIDIA module parameters are needed.
@@ -13,12 +13,12 @@ and apply only to NVIDIA's own code.
 
 ## Supported configurations
 
-Tested on 620.70.06: RTX 3090 and RTX 3060 (Ampere only), over PCIe BAR1.
+Tested on 620.85.02: RTX 3090 and RTX 3060 (Ampere only), over PCIe BAR1.
 - RTX 3090 to RTX 3090: P2P works.
 - RTX 3060 to RTX 3060: P2P works.
 - RTX 3090 to RTX 3060: P2P works only after the `libcuda` patch below.
 
-Not tested on 620.70.06: Turing, Ada, Hopper, Blackwell, NVLink, and mixed generations.
+Not tested on 620.85.02: Turing, Ada, Hopper, Blackwell, NVLink, and mixed generations.
 The patched system `libcuda` was checked on these pairs, and 3090 to 3060 P2P works.
 The code carries over from the 615.78.08 branch, where those were reported to work.
 
@@ -48,14 +48,14 @@ separate console mapping.
    - Edit `/etc/default/grub`
    - Add `amd_iommu=on iommu=pt` to `GRUB_CMDLINE_LINUX_DEFAULT` (use `intel_iommu=on iommu=pt` on Intel)
    - Run `sudo update-grub`
-3. Install the [NVIDIA 620.70.06 driver](https://download.nvidia.com/XFree86/Linux-x86_64/620.70.06/NVIDIA-Linux-x86_64-620.70.06.run).
+3. Install the [NVIDIA 620.85.02 driver](https://download.nvidia.com/XFree86/Linux-x86_64/620.85.02/NVIDIA-Linux-x86_64-620.85.02.run).
 4. Run `./install.sh` in this repo.
 5. For pairs of different GPU models, back up and patch the system `libcuda` as described below.
 6. Reboot the server.
 
 ## `libcuda` patch for different GPU models
 
-The script matches byte signatures in the 620.70.06 `libcuda`. It stops with an error if
+The script matches byte signatures in the 620.85.02 `libcuda`. It stops with an error if
 any signature is missing, so it will not work on other driver versions.
 The patch was checked on a 3090 and 3060 pair only.
 
